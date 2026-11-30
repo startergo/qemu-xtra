@@ -153,6 +153,12 @@ jobs:
         cp .libs/libglide3x*.dylib ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/ || true
         ls -la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/
 
+    - name: Create artifact directory (Windows)
+      if: runner.os == 'Windows'
+      shell: msys2 {0}
+      run: |
+        mkdir -p artifacts/${{ matrix.os }}-${{ matrix.arch }}
+
     - name: Copy build artifacts (Windows)
       if: runner.os == 'Windows'
       shell: msys2 {0}
