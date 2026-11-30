@@ -1,58 +1,57 @@
 name: Build OpenGLide
 
+# Runner images: the Linux jobs do not run on the runner image at all - they run in
+# ubuntu:24.04 pinned BY DIGEST (UBUNTU_CONTAINER below), so an ubuntu-latest image
+# update cannot change the toolchain or config.guess under them (that is what broke
+# the Linux i386 link: see docs/ci.md). ubuntu-latest itself is exercised by the
+# 'canary' job (continue-on-error, weekly + manual) so an upcoming image change is
+# seen before it reaches the pinned digest. macOS and Windows run on explicit
+# images; when GitHub retires one, move it and bump UBUNTU_CONTAINER together.
+
 on:
   push:
     branches: [ master, main ]
   pull_request:
     branches: [ master, main ]
   workflow_dispatch:
+  schedule:
+    # weekly canary (Monday 06:00 UTC); the build jobs run too, as a full check
+    - cron: '0 6 * * 1'
 
+env:
+  # ubuntu:24.04 (24.04.5), linux/amd64 manifest list digest; gcc 13.3.0, ld.bfd 2.42,
+  # automake 1.16.5 (config.guess 2022), autoconf 2.71. Same image for the three
+  # container jobs and for docs/ci.md's local reproduction.
+  UBUNTU_CONTAINER: ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 jobs:
-  build:
+  # ---------------------------------------------------------------------------
+  # Native jobs: macOS (Xcode clang) and Windows x86_64 (MSYS2 MINGW64). They
+  # run directly on the runner image, no container.
+  # ---------------------------------------------------------------------------
+  build-native:
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux builds
-          - name: "Linux x86_64"
-            os: ubuntu-latest
-            arch: x86_64
-            configure_flags: "--disable-sdl"
-            install_deps: |
-              sudo apt-get update
-              sudo apt-get install -y build-essential autotools-dev automake libtool 
-              sudo apt-get install -y libgl1-mesa-dev libglu1-mesa-dev libx11-dev libxext-dev libxxf86vm-dev
-              sudo apt-get install -y pkg-config
-
-          - name: "Linux i386"
-            os: ubuntu-latest
-            arch: i386
-            configure_flags: "--disable-sdl"
-            install_deps: |
-              sudo dpkg --add-architecture i386
-              sudo apt-get update
-              sudo apt-get install -y build-essential autotools-dev automake libtool 
-              sudo apt-get install -y gcc-multilib g++-multilib
-              sudo apt-get install -y libgl1-mesa-dev:i386 libglu1-mesa-dev:i386 
-              sudo apt-get install -y libx11-dev:i386 libxext-dev:i386 libxxf86vm-dev:i386
-              sudo apt-get install -y pkg-config
-          
-          # macOS builds
+          # macOS builds (explicit image macos-15 = macOS 15 on arm64; the canary
+          # job covers Linux only)
           - name: "macOS ARM64 (macOS 15)"
-            os: macos-latest
+            os: macos-15
             arch: arm64
             configure_flags: "--disable-sdl"
             install_deps: |
               brew install -q autoconf automake libtool
               brew install --cask xquartz
-          
-          # Windows builds
+
+          # Windows x86_64: MSYS2 MINGW64 on an explicit image (windows-2022).
+          # MSYS2 is phasing MINGW64 out since 2026-03-15 - when its packages go,
+          # convert this entry like the i386 one (job build-container, mingw-w64
+          # cross-compile).
           - name: "Windows x86_64 (MSYS2)"
-            os: windows-latest
+            os: windows-2022
             arch: x86_64
             configure_flags: "--disable-sdl --enable-shared"
-            install_deps: |
-              # MSYS2 setup is handled by the action
             msys2_arch: mingw64
             msys2_packages: >-
               mingw-w64-x86_64-gcc
@@ -61,31 +60,13 @@ jobs:
               mingw-w64-x86_64-pkg-config
               mingw-w64-x86_64-freeglut
               mingw-w64-x86_64-glew
-          
-          - name: "Windows x86 (i386) (MSYS2)"
-            os: windows-latest
-            arch: i386
-            configure_flags: "--disable-sdl --enable-shared"
-            install_deps: |
-              # MSYS2 setup is handled by the action
-            msys2_arch: mingw32
-            msys2_packages: >-
-              mingw-w64-i686-gcc
-              mingw-w64-i686-autotools
-              mingw-w64-i686-libtool
-              mingw-w64-i686-pkg-config
-              mingw-w64-i686-freeglut
-              mingw-w64-i686-glew
-              mingw-w64-i686-tools-git
-
-    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Setup MSYS2 (Windows only)
+    - name: Setup MSYS2 (Windows)
       if: runner.os == 'Windows'
       uses: msys2/setup-msys2@v2
       with:
@@ -143,17 +124,8 @@ jobs:
         cd build
         ../openglide/configure ${{ matrix.configure_flags }}
 
-    - name: Configure (Linux/macOS i386)
-      if: runner.os != 'Windows' && matrix.arch == 'i386'
-      run: |
-        cd build
-        export CC="gcc -m32"
-        export CXX="g++ -m32"
-        export PKG_CONFIG_PATH="/usr/lib/i386-linux-gnu/pkgconfig:/usr/lib/pkgconfig"
-        ../openglide/configure ${{ matrix.configure_flags }}
-      
-    - name: Configure (Linux/macOS non-i386)
-      if: runner.os != 'Windows' && matrix.arch != 'i386'
+    - name: Configure (macOS)
+      if: runner.os != 'Windows'
       run: |
         cd build
         ../openglide/configure ${{ matrix.configure_flags }}
@@ -165,31 +137,12 @@ jobs:
         cd build
         make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
 
-    - name: Build (Linux/macOS i386)
-      if: runner.os != 'Windows' && matrix.arch == 'i386'
-      run: |
-        cd build
-        export CC="gcc -m32"
-        export CXX="g++ -m32"
-        make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
-
-    - name: Build (Linux/macOS non-i386)
-      if: runner.os != 'Windows' && matrix.arch != 'i386'
-      run: |
-        cd build
-        make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
-
-    - name: Create artifact directory (Windows)
-      if: runner.os == 'Windows'
-      shell: msys2 {0}
-      run: |
-        mkdir -p artifacts/${{ matrix.os }}-${{ matrix.arch }}
-
-    - name: Create artifact directory (Linux/macOS)
+    - name: Build (macOS)
       if: runner.os != 'Windows'
       run: |
-        mkdir -p artifacts/${{ matrix.os }}-${{ matrix.arch }}
-        
+        cd build
+        make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
+
     - name: Copy build artifacts (macOS with proper structure)
       if: runner.os == 'macOS'
       run: |
@@ -200,27 +153,6 @@ jobs:
         cp .libs/libglide3x*.dylib ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/ || true
         ls -la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/
 
-    - name: Copy build artifacts (Linux)
-      if: runner.os == 'Linux'
-      run: |
-        cd build
-        cp .libs/libglide2x.* ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/ || true
-        cp .libs/libglide3x.* ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/ || true
-        cp libglide2x.la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/ || true
-        cp libglide3x.la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/ || true
-        ls -la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/
-
-    - name: Build G2Xwrap (Windows i386 only)
-      if: runner.os == 'Windows' && matrix.arch == 'i386'
-      shell: msys2 {0}
-      run: |
-        cd g2xwrap
-        # Check if the required OpenGLide DLL was built
-        ls -la ../build/.libs/libglide2x*.dll
-        # Build G2Xwrap (requires MINGW32 environment)
-        make
-        ls -la *.dll || echo "No DLL files found"
-
     - name: Copy build artifacts (Windows)
       if: runner.os == 'Windows'
       shell: msys2 {0}
@@ -230,11 +162,6 @@ jobs:
         cp .libs/libglide3x.* ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/ || true
         cp libglide2x.la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/ || true
         cp libglide3x.la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/ || true
-        # Copy G2Xwrap DLLs only for i386 builds (where they were built)
-        if [ "${{ matrix.arch }}" = "i386" ]; then
-          cd ../g2xwrap
-          cp *.dll ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/ 2>/dev/null || echo "No G2Xwrap DLL files to copy"
-        fi
         cd ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/
         ls -la
 
@@ -245,9 +172,229 @@ jobs:
         path: artifacts/${{ matrix.os }}-${{ matrix.arch }}/
         retention-days: 30
 
+  # ---------------------------------------------------------------------------
+  # Container jobs: the two Linux builds and the Windows i386 cross-compile, all
+  # in the same ubuntu:24.04 image pinned by digest (UBUNTU_CONTAINER). Steps
+  # run as root in the container, so no sudo.
+  # ---------------------------------------------------------------------------
+  build-container:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    # The image pinned by digest (see the header); spelled out rather than taken
+    # from env.UBUNTU_CONTAINER because the job-level container key does not
+    # accept every context.
+    container: ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Linux x86_64"
+            os: ubuntu-latest
+            kind: native
+            arch: x86_64
+            configure_flags: "--disable-sdl"
+            install_deps: |
+              apt-get update
+              apt-get install -y build-essential autotools-dev automake libtool
+              apt-get install -y libgl1-mesa-dev libglu1-mesa-dev libx11-dev libxext-dev libxxf86vm-dev
+              apt-get install -y pkg-config
+          - name: "Linux i386"
+            os: ubuntu-latest
+            kind: native
+            arch: i386
+            configure_flags: "--disable-sdl"
+            install_deps: |
+              dpkg --add-architecture i386
+              apt-get update
+              apt-get install -y build-essential autotools-dev automake libtool
+              apt-get install -y gcc-multilib g++-multilib
+              apt-get install -y libgl1-mesa-dev:i386 libglu1-mesa-dev:i386
+              apt-get install -y libx11-dev:i386 libxext-dev:i386 libxxf86vm-dev:i386
+              apt-get install -y pkg-config
+          # Replaces the MSYS2 MINGW32 job (packages removed by MSYS2, run
+          # 46447806199). 'os' stays windows-latest so the artifact keeps its
+          # name and layout: openglide-windows-latest-i386.
+          - name: "Windows x86 (i386) (mingw-w64 cross)"
+            os: windows-latest
+            kind: cross
+            arch: i386
+            configure_flags: "--disable-sdl --enable-shared"
+            install_deps: |
+              apt-get update
+              apt-get install -y build-essential autotools-dev automake libtool pkg-config
+              apt-get install -y binutils-mingw-w64-i686 gcc-mingw-w64-i686 g++-mingw-w64-i686
+              apt-get install -y mingw-w64-i686-dev mingw-w64-tools
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Image this job runs in
+      run: |
+        echo "UBUNTU_CONTAINER=$UBUNTU_CONTAINER"
+        . /etc/os-release; echo "$PRETTY_NAME"
+        gcc --version | head -1
+        automake --version | head -1
+
+    - name: Install dependencies
+      run: ${{ matrix.install_deps }}
+
+    - name: Clean autotools cache
+      run: |
+        cd openglide
+        rm -f configure Makefile.in aclocal.m4 config.h.in
+        rm -rf autom4te.cache
+
+    - name: Run bootstrap
+      run: |
+        cd openglide
+        chmod +x bootstrap
+        ./bootstrap
+
+    - name: Create build directory
+      run: mkdir -p build
+
+    - name: Configure (Linux x86_64)
+      if: matrix.kind == 'native' && matrix.arch != 'i386'
+      run: |
+        cd build
+        ../openglide/configure ${{ matrix.configure_flags }}
+
+    - name: Configure (Linux i386)
+      if: matrix.kind == 'native' && matrix.arch == 'i386'
+      run: |
+        cd build
+        export CC="gcc -m32"
+        export CXX="g++ -m32"
+        export PKG_CONFIG_PATH="/usr/lib/i386-linux-gnu/pkgconfig:/usr/lib/pkgconfig"
+        ../openglide/configure ${{ matrix.configure_flags }}
+
+    - name: Configure (Windows i386 cross)
+      if: matrix.kind == 'cross'
+      run: |
+        cd build
+        export CC=i686-w64-mingw32-gcc
+        export CXX=i686-w64-mingw32-g++
+        export PKG_CONFIG=i686-w64-mingw32-pkg-config
+        ../openglide/configure --host=i686-w64-mingw32 ${{ matrix.configure_flags }}
+
+    - name: Build
+      run: |
+        cd build
+        make -j$(nproc)
+
+    - name: Build G2Xwrap (Windows i386 only)
+      if: matrix.kind == 'cross'
+      run: |
+        cd g2xwrap
+        # Check if the required OpenGLide DLL was built
+        ls -la ../build/.libs/libglide2x*.dll
+        # No MSYS2 here: g2xwrap/Makefile then uses the i686-w64-mingw32- prefix
+        make
+        ls -la *.dll || echo "No DLL files found"
+
+    # Artifacts go to artifacts/<os>-<arch>/ inside the workspace: the path the
+    # Upload step names below.
+    - name: Create artifact directory
+      run: mkdir -p artifacts/${{ matrix.os }}-${{ matrix.arch }}
+
+    - name: Copy build artifacts (Linux)
+      if: matrix.kind == 'native'
+      run: |
+        cp build/.libs/libglide2x.* build/.libs/libglide3x.* artifacts/${{ matrix.os }}-${{ matrix.arch }}/
+        cp build/libglide2x.la build/libglide3x.la artifacts/${{ matrix.os }}-${{ matrix.arch }}/
+        ls -la artifacts/${{ matrix.os }}-${{ matrix.arch }}/
+
+    - name: Copy build artifacts (Windows i386 cross)
+      if: matrix.kind == 'cross'
+      run: |
+        A=artifacts/${{ matrix.os }}-${{ matrix.arch }}
+        cp build/.libs/libglide2x.* build/.libs/libglide3x.* $A/
+        cp build/libglide2x.la build/libglide3x.la $A/
+        cp g2xwrap/*.dll $A/
+        # The DLLs are linked against GCC's shared runtime (the mingw-w64 package
+        # set ships no static unwinder, docs/ci.md): the three runtime DLLs the
+        # import libraries pull in travel with the artifact.
+        cp /usr/lib/gcc/i686-w64-mingw32/*/libstdc++-6.dll $A/
+        cp /usr/lib/gcc/i686-w64-mingw32/*/libgcc_s_dw2-1.dll $A/
+        cp /usr/i686-w64-mingw32/lib/libwinpthread-1.dll $A/
+        ls -la $A/
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: openglide-${{ matrix.os }}-${{ matrix.arch }}
+        path: artifacts/${{ matrix.os }}-${{ matrix.arch }}/
+        retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Canary: the Linux i386 build (the one the runner image broke) on
+  # ubuntu:latest, unpinned, so an image update that breaks it is seen here
+  # before the pinned digest is ever moved. Weekly (cron) and manual only;
+  # a failure does not fail the workflow.
+  # ---------------------------------------------------------------------------
+  canary:
+    name: "Linux i386 (ubuntu:latest canary)"
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    container: ubuntu:latest
+    strategy:
+      fail-fast: false
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        dpkg --add-architecture i386
+        apt-get update
+        apt-get install -y build-essential autotools-dev automake libtool
+        apt-get install -y gcc-multilib g++-multilib
+        apt-get install -y libgl1-mesa-dev:i386 libglu1-mesa-dev:i386
+        apt-get install -y libx11-dev:i386 libxext-dev:i386 libxxf86vm-dev:i386
+        apt-get install -y pkg-config
+
+    # What the canary is for: the image's toolchain in the log, next to the result.
+    - name: Toolchain in this image
+      run: |
+        . /etc/os-release; echo "$PRETTY_NAME"
+        gcc --version | head -1
+        ld.bfd --version | head -1
+        automake --version | head -1
+        grep -m1 '^timestamp=' /usr/share/automake-*/config.guess
+
+    - name: Clean autotools cache
+      run: |
+        cd openglide
+        rm -f configure Makefile.in aclocal.m4 config.h.in
+        rm -rf autom4te.cache
+
+    - name: Run bootstrap
+      run: |
+        cd openglide
+        chmod +x bootstrap
+        ./bootstrap
+
+    - name: Create build directory
+      run: mkdir -p build
+
+    - name: Configure
+      run: |
+        cd build
+        export CC="gcc -m32"
+        export CXX="g++ -m32"
+        export PKG_CONFIG_PATH="/usr/lib/i386-linux-gnu/pkgconfig:/usr/lib/pkgconfig"
+        ../openglide/configure --disable-sdl
+
+    - name: Build
+      run: |
+        cd build
+        make -j$(nproc)
+
   # Create a combined release artifact
   create-release:
-    needs: build
+    needs: [build-native, build-container]
     if: github.event_name == 'push' && contains(github.ref, 'refs/heads/')
     runs-on: ubuntu-latest
     
@@ -278,4 +425,3 @@ jobs:
       with:
         name: openglide-all-platforms
         path: release/
-        retention-days: 90
