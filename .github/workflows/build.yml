@@ -226,18 +226,29 @@ jobs:
               apt-get install -y mingw-w64-i686-dev mingw-w64-tools
 
     steps:
+    # The bare image has no git: without it actions/checkout falls back to a REST
+    # zip download. Install it first, so the checkout is an ordinary git clone.
+    - name: Install git
+      run: |
+        apt-get update
+        apt-get install -y git
+
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Image this job runs in
+    - name: Install dependencies
+      run: ${{ matrix.install_deps }}
+
+    # After the install, so it shows the toolchain the steps below use (the
+    # config.guess timestamp is the value the cause in docs/ci.md turns on).
+    - name: Toolchain in this image
       run: |
         echo "UBUNTU_CONTAINER=$UBUNTU_CONTAINER"
         . /etc/os-release; echo "$PRETTY_NAME"
         gcc --version | head -1
+        ld.bfd --version | head -1
         automake --version | head -1
-
-    - name: Install dependencies
-      run: ${{ matrix.install_deps }}
+        grep -m1 '^timestamp=' /usr/share/automake-*/config.guess
 
     - name: Clean autotools cache
       run: |
@@ -291,7 +302,7 @@ jobs:
         ls -la ../build/.libs/libglide2x*.dll
         # No MSYS2 here: g2xwrap/Makefile then uses the i686-w64-mingw32- prefix
         make
-        ls -la *.dll || echo "No DLL files found"
+        ls -la -- *.dll || echo "No DLL files found"
 
     # Artifacts go to artifacts/<os>-<arch>/ inside the workspace: the path the
     # Upload step names below.
@@ -314,10 +325,17 @@ jobs:
         cp g2xwrap/*.dll $A/
         # The DLLs are linked against GCC's shared runtime (the mingw-w64 package
         # set ships no static unwinder, docs/ci.md): the three runtime DLLs the
-        # import libraries pull in travel with the artifact.
-        cp /usr/lib/gcc/i686-w64-mingw32/*/libstdc++-6.dll $A/
-        cp /usr/lib/gcc/i686-w64-mingw32/*/libgcc_s_dw2-1.dll $A/
-        cp /usr/i686-w64-mingw32/lib/libwinpthread-1.dll $A/
+        # import libraries pull in travel with the artifact. Each is taken from
+        # where the compiler driver itself finds it. No glob: the toolchain
+        # ships a win32 and a posix copy of the libstdc++ / libgcc DLLs.
+        # (A driver that finds nothing answers with the bare name.)
+        for dll in libstdc++-6.dll libgcc_s_dw2-1.dll libwinpthread-1.dll; do
+          src=$(i686-w64-mingw32-g++ -print-file-name=$dll)
+          if [ "$src" = "$dll" ] || [ ! -f "$src" ]; then
+            echo "runtime DLL not found by the driver: $dll ($src)"; exit 1
+          fi
+          cp "$src" $A/
+        done
         ls -la $A/
 
     - name: Upload artifacts
@@ -342,6 +360,11 @@ jobs:
     strategy:
       fail-fast: false
     steps:
+    - name: Install git
+      run: |
+        apt-get update
+        apt-get install -y git
+
     - name: Checkout code
       uses: actions/checkout@v4
 
