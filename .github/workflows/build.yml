@@ -34,19 +34,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS: one universal (arm64 + x86_64) build on the explicit arm64
-          # image macos-15, so Intel Macs are covered without depending on an
-          # Intel runner image. XQuartz's X11 libraries are universal. Multiple
-          # -arch flags need --disable-dependency-tracking. The canary job
-          # covers Linux only.
-          - name: "macOS universal (arm64 + x86_64, macOS 15)"
+          # macOS: the SDL2 platform (platform/sdl), which takes QEMU's own
+          # window (SDL_CreateWindowFrom on the NSWindow); --disable-sdl would
+          # select the X11/GLX platform, which opens its own X display and needs
+          # XQuartz. Homebrew's SDL2 is single-architecture, so each slice is
+          # built natively on its own image and job macos-universal merges them
+          # with lipo. When the Intel image retires, build the x86_64 slice
+          # against an SDL2 built for x86_64 instead.
+          - name: "macOS ARM64 (macOS 15)"
             os: macos-15
-            arch: universal
-            arch_flags: "-arch arm64 -arch x86_64"
-            configure_flags: "--disable-sdl --disable-dependency-tracking"
+            arch: arm64
+            configure_flags: ""
             install_deps: |
-              brew install -q autoconf automake libtool
-              brew install --cask xquartz
+              brew install -q autoconf automake libtool pkgconf sdl2
+
+          - name: "macOS x86_64 (macOS 15 Intel)"
+            os: macos-15-intel
+            arch: x86_64
+            configure_flags: ""
+            install_deps: |
+              brew install -q autoconf automake libtool pkgconf sdl2
 
           # Windows x86_64: MSYS2 MINGW64 on an explicit image (windows-2022).
           # MSYS2 is phasing MINGW64 out since 2026-03-15 - when its packages go,
@@ -130,10 +137,6 @@ jobs:
 
     - name: Configure (macOS)
       if: runner.os != 'Windows'
-      env:
-        CFLAGS: ${{ matrix.arch_flags }}
-        CXXFLAGS: ${{ matrix.arch_flags }}
-        LDFLAGS: ${{ matrix.arch_flags }}
       run: |
         cd build
         ../openglide/configure ${{ matrix.configure_flags }}
@@ -161,18 +164,6 @@ jobs:
         cp .libs/libglide3x*.dylib ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/ || true
         ls -la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/
 
-    - name: Check both macOS slices (arm64 + x86_64)
-      if: runner.os == 'macOS'
-      run: |
-        n=0
-        for f in artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/*.dylib; do
-          [ -L "$f" ] && continue
-          lipo -info "$f"
-          lipo "$f" -verify_arch arm64 x86_64 || { echo "::error::$f is not universal"; exit 1; }
-          n=$((n+1))
-        done
-        [ "$n" -ge 2 ] || { echo "::error::expected libglide2x and libglide3x dylibs, found $n"; exit 1; }
-
     - name: Create artifact directory (Windows)
       if: runner.os == 'Windows'
       shell: msys2 {0}
@@ -196,6 +187,46 @@ jobs:
       with:
         name: openglide-${{ matrix.os }}-${{ matrix.arch }}
         path: artifacts/${{ matrix.os }}-${{ matrix.arch }}/
+        retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # macOS universal: merge the arm64 and x86_64 slices with lipo. The gate fails
+  # unless both dylibs carry both slices, every slice links SDL2 and no slice
+  # links X11.
+  # ---------------------------------------------------------------------------
+  macos-universal:
+    name: macOS universal (lipo arm64 + x86_64)
+    needs: build-native
+    runs-on: macos-15
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: openglide-macos-15-arm64
+        path: in/arm64
+    - uses: actions/download-artifact@v4
+      with:
+        name: openglide-macos-15-intel-x86_64
+        path: in/x86_64
+    - name: Merge and check
+      run: |
+        out=artifacts/macos-universal/opt/homebrew/lib
+        mkdir -p "$out"
+        for lib in libglide2x.0.dylib libglide3x.0.dylib; do
+          lipo -create in/arm64/opt/homebrew/lib/$lib in/x86_64/opt/homebrew/lib/$lib -output "$out/$lib"
+          ln -sf $lib "$out/${lib%.0.dylib}.dylib"
+          lipo -info "$out/$lib"
+          lipo "$out/$lib" -verify_arch arm64 x86_64 || { echo "::error::$lib is not universal"; exit 1; }
+          for a in arm64 x86_64; do
+            deps=$(otool -L -arch $a "$out/$lib")
+            echo "$deps"
+            echo "$deps" | grep -q 'libSDL2' || { echo "::error::$lib ($a) does not link SDL2"; exit 1; }
+            if echo "$deps" | grep -qE 'X11|libGL\.|libGLU'; then echo "::error::$lib ($a) links X11/GLX"; exit 1; fi
+          done
+        done
+    - uses: actions/upload-artifact@v4
+      with:
+        name: openglide-macos-universal
+        path: artifacts/macos-universal/
         retention-days: 30
 
   # ---------------------------------------------------------------------------
@@ -443,7 +474,7 @@ jobs:
 
   # Create a combined release artifact
   create-release:
-    needs: [build-native, build-container]
+    needs: [build-native, build-container, macos-universal]
     if: github.event_name == 'push' && contains(github.ref, 'refs/heads/')
     runs-on: ubuntu-latest
     
