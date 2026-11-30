@@ -77,7 +77,14 @@ case "$target_cpu" in
   ;;
   i?86)
     AC_MSG_RESULT(x86 compatible)
-    LDFLAGS="$LDFLAGS -Wl,--enable-stdcall-fixup"
+    dnl --enable-stdcall-fixup is a PE (Windows) linker option: it resolves the
+    dnl undecorated stdcall names of Glide2x.def / Glide3x.def. The ELF linker
+    dnl rejects it ("unrecognized option"), so add it for Windows hosts only.
+    case "$host_os" in
+      *mingw* | *cygwin*)
+        LDFLAGS="$LDFLAGS -Wl,--enable-stdcall-fixup"
+      ;;
+    esac
   ;;
   *)
    AC_MSG_RESULT(unknown)
