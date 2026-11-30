@@ -34,12 +34,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS builds (explicit image macos-15 = macOS 15 on arm64; the canary
-          # job covers Linux only)
-          - name: "macOS ARM64 (macOS 15)"
+          # macOS: one universal (arm64 + x86_64) build on the explicit arm64
+          # image macos-15, so Intel Macs are covered without depending on an
+          # Intel runner image. XQuartz's X11 libraries are universal. Multiple
+          # -arch flags need --disable-dependency-tracking. The canary job
+          # covers Linux only.
+          - name: "macOS universal (arm64 + x86_64, macOS 15)"
             os: macos-15
-            arch: arm64
-            configure_flags: "--disable-sdl"
+            arch: universal
+            arch_flags: "-arch arm64 -arch x86_64"
+            configure_flags: "--disable-sdl --disable-dependency-tracking"
             install_deps: |
               brew install -q autoconf automake libtool
               brew install --cask xquartz
@@ -126,6 +130,10 @@ jobs:
 
     - name: Configure (macOS)
       if: runner.os != 'Windows'
+      env:
+        CFLAGS: ${{ matrix.arch_flags }}
+        CXXFLAGS: ${{ matrix.arch_flags }}
+        LDFLAGS: ${{ matrix.arch_flags }}
       run: |
         cd build
         ../openglide/configure ${{ matrix.configure_flags }}
@@ -152,6 +160,18 @@ jobs:
         cp .libs/libglide2x*.dylib ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/ || true
         cp .libs/libglide3x*.dylib ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/ || true
         ls -la ../artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/
+
+    - name: Check both macOS slices (arm64 + x86_64)
+      if: runner.os == 'macOS'
+      run: |
+        n=0
+        for f in artifacts/${{ matrix.os }}-${{ matrix.arch }}/opt/homebrew/lib/*.dylib; do
+          [ -L "$f" ] && continue
+          lipo -info "$f"
+          lipo "$f" -verify_arch arm64 x86_64 || { echo "::error::$f is not universal"; exit 1; }
+          n=$((n+1))
+        done
+        [ "$n" -ge 2 ] || { echo "::error::expected libglide2x and libglide3x dylibs, found $n"; exit 1; }
 
     - name: Create artifact directory (Windows)
       if: runner.os == 'Windows'
